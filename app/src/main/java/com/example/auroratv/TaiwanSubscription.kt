@@ -11,6 +11,9 @@ import java.util.Locale
 /** Downloads and parses a Clash-style subscription without evaluating YAML tags or expressions. */
 object TaiwanSubscription {
     const val DEFAULT_URL = "https://sublink.qwwp.cc.cd/share/df5nao8"
+    const val TUN_IPV4 = "172.19.0.1/30"
+    const val TUN_IPV6 = "fdfe:dcba:9876::1/126"
+    const val PUBLIC_DNS = "1.1.1.1"
 
     data class TrojanNode(
         val name: String,
@@ -76,13 +79,14 @@ object TaiwanSubscription {
             .put("tag", "tun-in")
             .put("interface_name", "aurora-tun")
             .put("address", JSONArray()
-                .put("172.19.0.1/30")
-                .put("fdfe:dcba:9876::1/126"))
+                .put(TUN_IPV4)
+                .put(TUN_IPV6))
             .put("mtu", 1500)
             .put("auto_route", true)
             .put("strict_route", true)
             .put("stack", "system"))
         val routeRules = JSONArray()
+            .put(JSONObject().put("port", 53).put("action", "hijack-dns"))
             .put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
             .put(JSONObject().put("ip_cidr", JSONArray()
                 .put("10.0.0.0/8")
@@ -104,7 +108,7 @@ object TaiwanSubscription {
             .put("dns", JSONObject().put("servers", JSONArray().put(JSONObject()
                 .put("type", "udp")
                 .put("tag", "public")
-                .put("server", "1.1.1.1")
+                .put("server", PUBLIC_DNS)
                 .put("server_port", 53))))
             .put("inbounds", inbounds)
             .put("outbounds", JSONArray()

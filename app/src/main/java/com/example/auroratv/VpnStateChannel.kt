@@ -12,12 +12,14 @@ import android.os.Process
 /** Small Binder-only status protocol; this file never loads the native VPN classes. */
 internal object VpnStateChannel {
     const val ACTION = "com.example.auroratv.VPN_STATUS"
+    const val ACTION_STOP = "com.example.auroratv.VPN_STOP"
     const val EXTRA_CONFIG = "sing_box_config"
     const val EXTRA_NODE = "node_name"
+    const val EXTRA_REQUEST = "request_id"
     private const val DESCRIPTOR = "com.example.auroratv.VpnStatus.v1"
     private const val STATUS = IBinder.FIRST_CALL_TRANSACTION
 
-    data class Snapshot(val running: Boolean = false, val error: String? = null, val node: String? = null)
+    data class Snapshot(val running: Boolean = false, val error: String? = null, val node: String? = null, val request: String? = null)
     @Volatile var current = Snapshot()
         private set
 
@@ -33,6 +35,7 @@ internal object VpnStateChannel {
                 reply?.writeInt(if (state.running) 1 else 0)
                 reply?.writeString(state.error)
                 reply?.writeString(state.node)
+                reply?.writeString(state.request)
                 return true
             }
             return super.onTransact(code, data, reply, flags)
@@ -83,6 +86,8 @@ internal object VpnStateChannel {
         override fun onBindingDied(name: ComponentName?) { closeBinding(); failure = "VPN 绑定已失效，请重试连接" }
         override fun onNullBinding(name: ComponentName?) { closeBinding(); failure = "VPN 状态服务未就绪" }
 
+        fun isAvailable(): Boolean = remote?.isBinderAlive == true
+
         fun snapshot(): Snapshot {
             attach()
             val binder = remote ?: return Snapshot(error = failure)
@@ -92,7 +97,7 @@ internal object VpnStateChannel {
                 input.writeInterfaceToken(DESCRIPTOR)
                 check(binder.transact(STATUS, input, output, 0)) { "VPN status unavailable" }
                 output.readException()
-                Snapshot(output.readInt() != 0, output.readString(), output.readString())
+                Snapshot(output.readInt() != 0, output.readString(), output.readString(), output.readString())
             } catch (_: Exception) {
                 remote = null
                 Snapshot(error = "VPN 进程已退出，请重试连接")

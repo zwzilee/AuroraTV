@@ -17,6 +17,10 @@
             android:screenOrientation="landscape"
             android:exported="false" />
         <activity
+            android:name=".TvDetailsActivity"
+            android:screenOrientation="landscape"
+            android:exported="false" />
+        <activity
             android:name=".PairingActivity"
             android:screenOrientation="landscape"
             android:exported="false" />

@@ -1,0 +1,3 @@
+5d17b5b8ae5d1ac361ef2866602136881053e374bf184db0c39af47da5ad1376  AuroraTV-1.0.2-arm64-v8a-debug.apk
+8a2ad96124d5f0286edea3896a54b988d27be055fe82d0be71e9856d038ccc81  AuroraTV-1.0.2-armeabi-v7a-debug.apk
+d5eecbe4b3b073e038291d98c174cc410b7665b0cad99434a5a504233e79a578  AuroraTV-1.0.2-source.zip

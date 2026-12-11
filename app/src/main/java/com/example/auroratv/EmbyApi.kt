@@ -27,7 +27,14 @@ class EmbyApi(private val rawServer: String) {
         val overview: String,
         val imageTag: String?,
         val backdropTag: String?,
-        val runTimeTicks: Long?
+        val runTimeTicks: Long?,
+        val productionYear: Int? = null,
+        val communityRating: Double? = null,
+        val genres: List<String> = emptyList(),
+        val seriesName: String? = null,
+        val indexNumber: Int? = null,
+        val parentIndexNumber: Int? = null,
+        val playbackPositionTicks: Long? = null
     )
 
     fun authenticate(username: String, password: String): String {
@@ -53,36 +60,69 @@ class EmbyApi(private val rawServer: String) {
         }
     }
 
-    fun items(parentId: String? = null): List<MediaItem> {
+    fun items(
+        parentId: String? = null,
+        itemTypes: String = "Movie,Series,Episode,Video",
+        limit: Int = 60,
+        sortBy: String = "DateCreated,SortName",
+        searchTerm: String? = null,
+        startIndex: Int = 0
+    ): List<MediaItem> {
         val query = linkedMapOf(
-            "IncludeItemTypes" to "Movie,Series,Episode,Video",
+            "IncludeItemTypes" to itemTypes,
             "Recursive" to "true",
-            "Fields" to "Overview,ImageTags,BackdropImageTags,RunTimeTicks,MediaSources",
-            "Limit" to "60",
-            "SortBy" to "DateCreated,SortName",
+            "Fields" to DETAIL_FIELDS,
+            "Limit" to limit.coerceIn(1, 100).toString(),
+            "StartIndex" to startIndex.coerceAtLeast(0).toString(),
+            "SortBy" to sortBy,
             "SortOrder" to "Descending"
         )
         if (parentId != null) query["ParentId"] = parentId
+        if (!searchTerm.isNullOrBlank()) query["SearchTerm"] = searchTerm
         val encoded = query.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
         val root = JSONObject(request("/Users/$userId/Items?$encoded"))
         val array = root.optJSONArray("Items") ?: JSONArray()
-        return buildList {
-            for (i in 0 until array.length()) {
-                val item = array.getJSONObject(i)
-                val imageTags = item.optJSONObject("ImageTags")
-                val backdrop = item.optJSONArray("BackdropImageTags")
-                add(MediaItem(
-                    id = item.getString("Id"),
-                    name = item.optString("Name", "未命名"),
-                    type = item.optString("Type", "Video"),
-                    overview = item.optString("Overview", ""),
-                    imageTag = imageTags?.optString("Primary")?.takeIf { it.isNotBlank() },
-                    backdropTag = backdrop?.optString(0)?.takeIf { it.isNotBlank() },
-                    runTimeTicks = if (item.has("RunTimeTicks")) item.optLong("RunTimeTicks") else null
-                ))
-            }
-        }
+        return buildList { for (i in 0 until array.length()) array.optJSONObject(i)?.let { add(parseItem(it)) } }
     }
+
+    fun resumeItems(limit: Int = 20): List<MediaItem> {
+        val query = "Limit=${limit.coerceIn(1, 50)}&Fields=${enc(DETAIL_FIELDS)}"
+        val root = JSONObject(request("/Users/$userId/Items/Resume?$query"))
+        val array = root.optJSONArray("Items") ?: JSONArray()
+        return buildList { for (i in 0 until array.length()) array.optJSONObject(i)?.let { add(parseItem(it)) } }
+    }
+
+    fun itemDetails(itemId: String): MediaItem = parseItem(JSONObject(request("/Users/$userId/Items/${enc(itemId)}?Fields=${enc(DETAIL_FIELDS)}")))
+
+    fun seasons(seriesId: String): List<MediaItem> {
+        val root = JSONObject(request("/Shows/${enc(seriesId)}/Seasons?UserId=${enc(userId)}&Fields=${enc(DETAIL_FIELDS)}"))
+        val array = root.optJSONArray("Items") ?: JSONArray()
+        return buildList { for (i in 0 until array.length()) array.optJSONObject(i)?.let { add(parseItem(it)) } }
+    }
+
+    fun episodes(seriesId: String, seasonId: String): List<MediaItem> {
+        val root = JSONObject(request("/Shows/${enc(seriesId)}/Episodes?SeasonId=${enc(seasonId)}&UserId=${enc(userId)}&Fields=${enc(DETAIL_FIELDS)}"))
+        val array = root.optJSONArray("Items") ?: JSONArray()
+        return buildList { for (i in 0 until array.length()) array.optJSONObject(i)?.let { add(parseItem(it)) } }
+    }
+
+    private fun parseItem(item: JSONObject): MediaItem {
+        val imageTags = item.optJSONObject("ImageTags")
+        val backdrop = item.optJSONArray("BackdropImageTags")
+        val userData = item.optJSONObject("UserData")
+        val genres = item.optJSONArray("Genres")?.let { a -> (0 until a.length()).map { a.optString(it) }.filter(String::isNotBlank) }.orEmpty()
+        return MediaItem(
+            id = item.optString("Id"), name = item.optString("Name", "未命名"), type = item.optString("Type", "Video"),
+            overview = item.optString("Overview", ""), imageTag = imageTags?.optString("Primary")?.takeIf { it.isNotBlank() },
+            backdropTag = backdrop?.optString(0)?.takeIf { it.isNotBlank() }, runTimeTicks = item.takeIf { it.has("RunTimeTicks") }?.optLong("RunTimeTicks"),
+            productionYear = item.optInt("ProductionYear").takeIf { it > 0 }, communityRating = item.optDouble("CommunityRating").takeIf { it > 0 },
+            genres = genres, seriesName = item.optString("SeriesName").takeIf { it.isNotBlank() },
+            indexNumber = item.optInt("IndexNumber").takeIf { it > 0 }, parentIndexNumber = item.optInt("ParentIndexNumber").takeIf { it > 0 },
+            playbackPositionTicks = userData?.optLong("PlaybackPositionTicks")?.takeIf { it > 0 }
+        )
+    }
+
+    companion object { private const val DETAIL_FIELDS = "Overview,ImageTags,BackdropImageTags,RunTimeTicks,MediaSources,ProductionYear,CommunityRating,Genres,SeriesName,IndexNumber,ParentIndexNumber,UserData" }
 
     fun playbackUrl(item: MediaItem): String {
         val body = JSONObject().put("UserId", userId).put("MaxStreamingBitrate", 40_000_000)
@@ -99,18 +139,19 @@ class EmbyApi(private val rawServer: String) {
         return "$baseUrl${separator}api_key=${enc(accessToken)}&MediaSourceId=${enc(sourceId)}"
     }
 
-    fun imageUrl(itemId: String, tag: String?, width: Int = 360): String? {
+    fun imageUrl(itemId: String, tag: String?, width: Int = 360, type: String = "Primary"): String? {
         if (tag.isNullOrBlank()) return null
-        return "$server/Items/$itemId/Images/Primary?maxWidth=$width&tag=${enc(tag)}&api_key=${enc(accessToken)}"
+        val safeType = type.takeIf { it.matches(Regex("[A-Za-z]+")) } ?: "Primary"
+        return "$server/Items/${enc(itemId)}/Images/$safeType?maxWidth=${width.coerceIn(64, 1920)}&tag=${enc(tag)}&api_key=${enc(accessToken)}"
     }
 
-    fun imageBytes(url: String): ByteArray = requestBytes(url)
+    fun imageBytes(url: String): ByteArray = requestBytes(url, maxBytes = 4 * 1024 * 1024)
 
     private fun request(path: String, method: String = "GET", body: String? = null): String {
         return requestBytes("$server$path", method, body).toString(StandardCharsets.UTF_8)
     }
 
-    private fun requestBytes(url: String, method: String = "GET", body: String? = null): ByteArray {
+    private fun requestBytes(url: String, method: String = "GET", body: String? = null, maxBytes: Int = 8 * 1024 * 1024): ByteArray {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 12_000
@@ -128,10 +169,19 @@ class EmbyApi(private val rawServer: String) {
             if (body != null) connection.outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val payload = stream?.let { BufferedInputStream(it).use { input -> input.readBytes() } } ?: ByteArray(0)
+            val payload = stream?.let { BufferedInputStream(it).use { input ->
+                val output = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(16 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    require(output.size() + count <= maxBytes) { "Emby response too large" }
+                    output.write(buffer, 0, count)
+                }
+                output.toByteArray()
+            } } ?: ByteArray(0)
             if (code !in 200..299) {
-                val message = payload.toString(StandardCharsets.UTF_8).take(240)
-                throw IllegalStateException("Emby HTTP $code${if (message.isBlank()) "" else ": $message"}")
+                throw IllegalStateException("Emby HTTP $code")
             }
             return payload
         } finally {

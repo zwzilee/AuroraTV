@@ -6,6 +6,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -32,10 +34,31 @@ class MainActivity : Activity() {
     private var pendingVpnConfig: String? = null
     private var vpnStatusView: TextView? = null
     private var trojanStatusView: TextView? = null
+    private var tvHomeView: TvHomeView? = null
     private var trojanMessage = "内置节点：未连接"
     private var builtinConnectInFlight = false
     private var homeVisible = false
     private var lastScreen: (() -> Unit)? = null
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val vpnStateRefresh = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            val running = trojan.isConnected()
+            val node = trojan.activeNodeName()
+            trojanMessage = when {
+                running -> "内置节点：已连接 ${node.orEmpty()}"
+                trojan.hasActiveExternalVpn() -> "检测到其他 VPN；为保留现有连接，Aurora 暂不接管"
+                else -> trojanMessage.takeIf { it.contains("失败") || it.contains("授权") || it.contains("订阅") }
+                    ?: "内置节点：未连接"
+            }
+            trojanStatusView?.let { view ->
+                view.text = trojanMessage
+                view.setTextColor(if (running) accent else muted)
+            }
+            updateNetworkStatus(trojanMessage)
+            uiHandler.postDelayed(this, 1_500L)
+        }
+    }
 
     private val bg = Color.rgb(9, 13, 20)
     private val text = Color.rgb(243, 246, 252)
@@ -51,7 +74,8 @@ class MainActivity : Activity() {
         trojan = TrojanProxyController(this)
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         setContentView(root)
-        connectBuiltinTaiwanNode()
+        // Let the status service bind first; reopening the UI must reuse an existing tunnel.
+        uiHandler.postDelayed({ if (!isFinishing && !isDestroyed) connectBuiltinTaiwanNode() }, 600L)
         val profile = runCatching { ServerProfiles(this).selected() }.getOrNull()
         val savedServer = profile?.url ?: prefs.getString(KEY_SERVER, null)
         val savedToken = profile?.token?.takeIf { it.isNotBlank() }
@@ -75,10 +99,13 @@ class MainActivity : Activity() {
         super.onStart()
         activityVisible = true
         pairingPanel?.start()
+        uiHandler.removeCallbacks(vpnStateRefresh)
+        uiHandler.post(vpnStateRefresh)
     }
 
     override fun onStop() {
         activityVisible = false
+        uiHandler.removeCallbacks(vpnStateRefresh)
         pairingPanel?.stop()
         super.onStop()
     }
@@ -92,6 +119,8 @@ class MainActivity : Activity() {
 
     private fun showLogin() {
         homeVisible = false
+        tvHomeView?.close()
+        tvHomeView = null
         closeLoginPanel()
         val screen = LinearLayout(this).vertical().apply {
             setPadding(dp(36), dp(20), dp(36), dp(16))
@@ -125,76 +154,38 @@ class MainActivity : Activity() {
         closeLoginPanel()
         homeVisible = true
         val client = api ?: run { showLogin(); return }
-        val screen = LinearLayout(this).vertical().apply { setPadding(dp(54), dp(30), dp(54), dp(24)) }
-        val header = LinearLayout(this).horizontal().apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(label("Aurora TV", 30, text, true), LinearLayout.LayoutParams(0, -2, 1f))
-        val vpnState = label(if (vpn.isConnected()) "VPN 已连接" else "VPN 未连接", 16, if (vpn.isConnected()) accent else muted)
-        trojanStatusView = label(trojanStatus(), 15, if (trojan.isConnected()) accent else muted)
-        header.addView(vpnState, lp(false, 52, 130).withMargins(0, 0, 12, 0))
-        header.addView(trojanStatusView, lp(false, 52, 170).withMargins(0, 0, 12, 0))
-        header.addView(action("设置", Color.rgb(34, 45, 61)).apply { setOnClickListener { showSettings() } }, lp(false, 52, 150))
-        screen.addView(header)
-        screen.addView(label("你好，${client.userName}", 18, muted).withMargins(0, 6, 0, 24))
-        val scroll = ScrollView(this)
-        val content = LinearLayout(this).vertical()
-        content.addView(label("媒体库", 24, text, true).withMargins(0, 0, 0, 10))
-        val row = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val cards = LinearLayout(this).horizontal()
-        row.addView(cards)
-        content.addView(row, lp(match = true, height = 286))
-        content.addView(label("加载中…", 18, muted).withMargins(0, 24, 0, 0))
-        scroll.addView(content)
-        screen.addView(scroll, lp(match = true, height = 0, weight = 1f))
-        replace(screen)
-        io.execute {
-            try {
-                val libraries = client.libraries()
-                val items = if (libraries.isNotEmpty()) client.items(libraries.first().id) else client.items()
-                runOnUiThread {
-                    content.getChildAt(1)?.let { (it as? HorizontalScrollView)?.let { hsv ->
-                        val cardRow = hsv.getChildAt(0) as? LinearLayout ?: return@let
-                        cardRow.removeAllViews()
-                        items.take(12).forEach { media -> cardRow.addView(mediaCard(client, media)) }
-                    } }
-                    (content.getChildAt(2) as? TextView)?.text = if (items.isEmpty()) "媒体库暂无可播放内容" else "${items.size} 个媒体项目 · 选择卡片开始播放"
-                }
-            } catch (error: Throwable) {
-                runOnUiThread { (content.getChildAt(2) as? TextView)?.text = error.message ?: "媒体库加载失败" }
-            }
-        }
+        tvHomeView?.close()
+        tvHomeView = TvHomeView(
+            activity = this,
+            api = client,
+            onSettings = { showSettings() },
+            onServers = { startActivityForResult(Intent(this, PairingActivity::class.java), PAIR_REQUEST) },
+            initialNetworkStatus = trojanMessage
+        )
+        replace(tvHomeView!!)
         lastScreen = { showHome() }
     }
 
-    private fun mediaCard(client: EmbyApi, item: EmbyApi.MediaItem): View {
-        val card = LinearLayout(this).vertical().apply {
-            isFocusable = true
-            isClickable = true
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            contentDescription = "${item.name}，${item.type}"
-            setOnClickListener {
-                io.execute {
-                    try {
-                        val url = client.playbackUrl(item)
-                        runOnUiThread { startActivity(Intent(this@MainActivity, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_URL, url)) }
-                    } catch (error: Throwable) { runOnUiThread { toast(error.message ?: "获取播放地址失败") } }
-                }
-            }
-        }
-        FocusBackground.apply(card, dp(12).toFloat())
-        val poster = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; setBackgroundColor(Color.rgb(31, 42, 57)) }
-        card.addView(poster, lp(false, 205, 145))
-        card.addView(label(item.name, 16, text, true).withMargins(4, 9, 4, 0), lp(false, 48, 145))
-        val imageUrl = client.imageUrl(item.id, item.imageTag, 360)
-        if (imageUrl != null) io.execute {
-            try { val bytes = client.imageBytes(imageUrl); val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size); runOnUiThread { poster.setImageBitmap(bitmap) } } catch (_: Throwable) { }
-        }
-        return card.withMargins(0, 0, 14, 0)
+    /** VPN owner calls this after asynchronous connect/disconnect state changes. */
+    internal fun updateNetworkStatus(value: String) {
+        trojanMessage = value
+        tvHomeView?.updateNetworkStatus(value)
+        trojanStatusView?.text = value
     }
+
+    /** Called by the Activity back-key handler to restore focus to the active TV nav item. */
+    internal fun handleTvHomeBack(): Boolean = tvHomeView?.handleTvBack() ?: false
 
     private fun trojanStatus(): String = trojanMessage
 
     private fun connectBuiltinTaiwanNode(force: Boolean = false) {
-        if (builtinConnectInFlight || (trojan.isConnected() && !force)) return
+        if (builtinConnectInFlight || isFinishing || isDestroyed) return
+        if (!force && !prefs.getBoolean(KEY_AUTO_CONNECT, true)) return
+        if (trojan.isConnected()) { updateNetworkStatus("内置节点：已连接 ${trojan.activeNodeName().orEmpty()}"); return }
+        if (trojan.hasActiveExternalVpn()) {
+            updateNetworkStatus("检测到其他 VPN；为保留现有连接，Aurora 暂不接管")
+            return
+        }
         val permission = trojan.prepareIntent()
         if (permission != null) {
             trojanMessage = "内置节点：等待系统 VPN 确认"
@@ -207,18 +198,15 @@ class MainActivity : Activity() {
         trojanStatusView?.text = trojanMessage
         io.execute {
             try {
-                val selected = TaiwanSubscription.fetch().firstOrNull()
-                    ?: throw IllegalStateException("订阅中没有可用台湾 Trojan 节点")
-                runOnUiThread {
-                    trojanMessage = "内置节点：正在连接 ${selected.name}…"
-                    trojanStatusView?.text = trojanMessage
-                }
-                trojan.connect(selected) { result ->
+                val nodes = TaiwanSubscription.fetch()
+                check(nodes.isNotEmpty()) { "订阅中没有可用台湾 Trojan 节点" }
+                if (isFinishing || isDestroyed) return@execute
+                runOnUiThread { updateNetworkStatus("内置节点：正在连接台湾节点…") }
+                trojan.connect(nodes) { result ->
                     runOnUiThread {
                         builtinConnectInFlight = false
-                        trojanMessage = if (result.isSuccess) "内置节点：隧道已启动 ${selected.name}" else "内置节点：${result.exceptionOrNull()?.message ?: "连接失败"}"
-                        trojanStatusView?.text = trojanMessage
-                        if (result.isSuccess && homeVisible && !isFinishing && !isDestroyed) showHome()
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        updateNetworkStatus(if (result.isSuccess) "内置节点：已连接 ${trojan.activeNodeName().orEmpty()}" else "内置节点：${result.exceptionOrNull()?.message ?: "连接失败"}")
                     }
                 }
             } catch (error: Throwable) {
@@ -232,6 +220,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
+        tvHomeView?.close()
         closeLoginPanel()
         trojan.close()
         io.shutdownNow()
@@ -241,6 +231,8 @@ class MainActivity : Activity() {
     private fun showSettings() {
         closeLoginPanel()
         homeVisible = false
+        tvHomeView?.close()
+        tvHomeView = null
         val screen = LinearLayout(this).vertical().apply { setPadding(dp(70), dp(38), dp(70), dp(28)) }
         val header = LinearLayout(this).horizontal().apply { gravity = Gravity.CENTER_VERTICAL }
         header.addView(label("设置", 30, text, true), LinearLayout.LayoutParams(0, -2, 1f))
@@ -252,9 +244,29 @@ class MainActivity : Activity() {
         }, lp(match = false, height = 54, width = 300).withMargins(0, 0, 0, 18))
         screen.addView(label("内置台湾节点", 23, accent, true).withMargins(0, 0, 0, 6))
         screen.addView(label(trojanStatus(), 17, muted).apply { trojanStatusView = this }, lp(match = true, height = 36))
-        screen.addView(action("刷新订阅并连接台湾节点", Color.rgb(34, 45, 61)).apply {
+        val autoConnect = android.widget.CheckBox(this).apply {
+            text = "打开应用时自动连接台湾节点"
+            setTextColor(this@MainActivity.text)
+            textSize = 18f
+            isChecked = prefs.getBoolean(KEY_AUTO_CONNECT, true)
+            setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_AUTO_CONNECT, checked).apply() }
+        }
+        screen.addView(autoConnect, lp(true, 52))
+        screen.addView(label("已有其他 VPN 时保留原连接；离开页面或打开播放器均保持 Aurora 隧道。", 16, muted), lp(true, 44))
+        val tunnelButtons = LinearLayout(this).horizontal()
+        tunnelButtons.addView(action("连接台湾节点", accent).apply {
             setOnClickListener { connectBuiltinTaiwanNode(force = true) }
-        }, lp(match = false, height = 54, width = 300).withMargins(0, 0, 0, 18))
+        }, lp(false, 54, 250).withMargins(0, 0, 16, 0))
+        tunnelButtons.addView(action("断开内置节点", Color.rgb(34, 45, 61)).apply {
+            setOnClickListener {
+                prefs.edit().putBoolean(KEY_AUTO_CONNECT, false).apply()
+                autoConnect.isChecked = false
+                trojan.disconnect { result -> runOnUiThread {
+                    updateNetworkStatus(if (result.isSuccess) "内置节点：未连接" else "断开失败，请重试")
+                } }
+            }
+        }, lp(false, 54, 250))
+        screen.addView(tunnelButtons, lp(true, 54).withMargins(0, 0, 0, 18))
         screen.addView(label("WireGuard VPN", 23, accent, true).withMargins(0, 0, 0, 8))
         val config = EditText(this).apply {
             hint = "粘贴 WireGuard .conf（PrivateKey、Address、Peer）"
@@ -268,7 +280,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(20, 28, 40))
             setText(prefs.getString(KEY_VPN_CONFIG, "") ?: "")
         }
-        screen.addView(config, lp(match = true, height = 0, weight = 1f).withMargins(0, 0, 0, 14))
+        screen.addView(config, lp(match = true, height = 180).withMargins(0, 0, 0, 14))
         val vpnStatus = label(if (vpn.isConnected()) "隧道状态：已连接" else "隧道状态：未连接", 17, muted)
         vpnStatusView = vpnStatus
         screen.addView(vpnStatus, lp(match = true, height = 36))
@@ -287,8 +299,8 @@ class MainActivity : Activity() {
         buttons.addView(saveConnect, lp(false, 58, 210).withMargins(0, 0, 12, 0)); buttons.addView(disconnect, lp(false, 58, 150))
         screen.addView(buttons)
         screen.addView(label("WireGuard 配置只保存在本机应用存储中。连接前 Android 会显示系统 VPN 确认页。", 15, muted).withMargins(0, 18, 0, 0))
-        replace(screen)
-        saveConnect.requestFocus()
+        replace(ScrollView(this).apply { isFillViewport = true; addView(screen) })
+        autoConnect.requestFocus()
     }
 
     private fun connectVpn(value: String, status: TextView) {
@@ -327,6 +339,13 @@ class MainActivity : Activity() {
         }
     }
 
+    @Deprecated("Legacy back dispatch for API 26 TV devices")
+    override fun onBackPressed() {
+        if (homeVisible && handleTvHomeBack()) return
+        if (!homeVisible && api != null) { showHome(); return }
+        super.onBackPressed()
+    }
+
     private fun replace(view: View) { root.removeAllViews(); root.addView(view, FrameLayout.LayoutParams(-1, -1)); view.isFocusableInTouchMode = true }
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -349,5 +368,6 @@ class MainActivity : Activity() {
         private const val KEY_USER_ID = "userId"
         private const val KEY_USER_NAME = "userName"
         private const val KEY_VPN_CONFIG = "vpnConfig"
+        private const val KEY_AUTO_CONNECT = "autoConnectTaiwan"
     }
 }
