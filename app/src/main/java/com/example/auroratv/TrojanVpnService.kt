@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.nekohasekai.libbox.CommandServer
@@ -21,6 +22,7 @@ import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LocalDNSTransport
 import io.nekohasekai.libbox.NetworkInterfaceIterator
 import io.nekohasekai.libbox.PlatformInterface
+import io.nekohasekai.libbox.SetupOptions
 import io.nekohasekai.libbox.StringIterator
 import io.nekohasekai.libbox.SystemProxyStatus
 import io.nekohasekai.libbox.TunOptions
@@ -36,7 +38,9 @@ class TrojanVpnService : VpnService(), CommandServerHandler {
     private var commandServer: CommandServer? = null
     private var platform: Platform? = null
     private var activeConfig: String? = null
+    private var activeNodeName: String? = null
     private var destroyed = false
+    private var libboxInitialized = false
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var defaultNetworkManager: ConnectivityManager? = null
     private var defaultNetworkListener: InterfaceUpdateListener? = null
@@ -48,6 +52,37 @@ class TrojanVpnService : VpnService(), CommandServerHandler {
         startForeground(NOTIFICATION_ID, notification("正在启动台湾节点"))
     }
 
+    /** Native code is initialized only here, in the separate :vpn process. */
+    private fun ensureLibbox() {
+        if (libboxInitialized) return
+        val base = java.io.File(filesDir, "libbox").apply { mkdirs() }
+        val work = java.io.File(base, "work").apply { mkdirs() }
+        val temp = java.io.File(cacheDir, "libbox").apply { mkdirs() }
+        Libbox.setLocale(java.util.Locale.getDefault().toLanguageTag())
+        Libbox.setDefaultAppId(packageName)
+        Libbox.setup(SetupOptions().apply {
+            setBasePath(base.absolutePath)
+            setWorkingPath(work.absolutePath)
+            setTempPath(temp.absolutePath)
+            setFixAndroidStack(true)
+            setLogMaxLines(100)
+            setDebug(false)
+        })
+        libboxInitialized = true
+    }
+
+    private fun enqueue(task: () -> Unit) {
+        try { executor.execute(task) } catch (_: java.util.concurrent.RejectedExecutionException) {
+            publishState(false, lastError)
+        }
+    }
+
+    private fun publishState(isRunning: Boolean, error: String? = lastError) {
+        running = isRunning
+        lastError = error
+        VpnStateChannel.publish(VpnStateChannel.Snapshot(isRunning, error, activeNodeName))
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val config = intent?.getStringExtra(EXTRA_CONFIG)
         if (config.isNullOrBlank()) {
@@ -55,8 +90,9 @@ class TrojanVpnService : VpnService(), CommandServerHandler {
             return START_NOT_STICKY
         }
         activeConfig = config
-        running = false
-        executor.execute { startCore(config) }
+        activeNodeName = intent.getStringExtra(VpnStateChannel.EXTRA_NODE)
+        publishState(false, null)
+        enqueue { startCore(config) }
         return START_STICKY
     }
 
@@ -66,7 +102,7 @@ class TrojanVpnService : VpnService(), CommandServerHandler {
         try {
             synchronized(stateLock) {
                 check(!destroyed) { "VPN 服务已销毁" }
-                check(AuroraApplication.libboxReady) { "VPN 内核初始化失败" }
+                ensureLibbox()
                 val adapter = Platform(this)
                 server = CommandServer(this, adapter)
                 commandServer = server
@@ -80,15 +116,14 @@ class TrojanVpnService : VpnService(), CommandServerHandler {
                 if (commandServer !== server || destroyed) {
                     throw IllegalStateException("VPN 服务在启动期间已停止")
                 }
-                running = true
+                publishState(true, null)
             }
             updateNotification("台湾节点隧道已启动")
         } catch (error: Throwable) {
             val message = sanitizeError(error)
             Log.e(TAG, "libbox start failed: $message")
             synchronized(stateLock) {
-                running = false
-                lastError = message
+                publishState(false, message)
                 if (commandServer === server) {
                     commandServer = null
                     platform = null
@@ -102,7 +137,7 @@ class TrojanVpnService : VpnService(), CommandServerHandler {
 
     private fun stopCore() {
         val server = synchronized(stateLock) {
-            running = false
+            publishState(false, lastError)
             commandServer.also {
                 commandServer = null
                 platform = null
@@ -115,16 +150,16 @@ class TrojanVpnService : VpnService(), CommandServerHandler {
 
     override fun onDestroy() {
         synchronized(stateLock) { destroyed = true }
-        running = false
-        executor.execute { stopCore() }
+        publishState(false, lastError)
+        enqueue { stopCore() }
         executor.shutdown()
         super.onDestroy()
     }
 
     override fun onRevoke() {
         synchronized(stateLock) { destroyed = true }
-        running = false
-        executor.execute { stopCore(); stopSelf() }
+        publishState(false, lastError)
+        enqueue { stopCore(); stopSelf() }
         super.onRevoke()
     }
 
@@ -135,13 +170,13 @@ class TrojanVpnService : VpnService(), CommandServerHandler {
 
     override fun serviceReload() {
         val config = activeConfig ?: return
-        executor.execute { startCore(config) }
+        enqueue { startCore(config) }
     }
 
     override fun serviceStop() {
         synchronized(stateLock) { destroyed = true }
-        running = false
-        executor.execute { stopCore(); stopSelf() }
+        publishState(false, lastError)
+        enqueue { stopCore(); stopSelf() }
     }
 
     override fun setSystemProxyEnabled(isEnabled: Boolean) = Unit

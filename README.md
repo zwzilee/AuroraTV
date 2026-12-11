@@ -33,23 +33,23 @@ Linux / macOS：
 sh ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-Wrapper 从华为云镜像下载 Gradle 8.10.2，并固定发行包 SHA-256。依赖仓库仍为 Google Maven、Maven Central 与 Gradle Plugin Portal。核心使用本地 `app/libs/libbox-android-2.1.6.aar`，包含 arm64-v8a、armeabi-v7a、x86 和 x86_64；不要再加入第二份 libbox AAR。
+Wrapper 从华为云镜像下载 Gradle 8.10.2，并固定发行包 SHA-256。依赖仓库仍为 Google Maven、Maven Central 与 Gradle Plugin Portal。核心使用本地 `app/libs/libbox-android-2.1.6.aar`，构建时拆成两个独立 ABI APK：`arm64-v8a` 和 `armeabi-v7a`；每台设备安装对应架构的一个 APK。调试包位于 `app/build/outputs/apk/debug/`，文件名带 ABI 标签。项目刻意省略 x86/x86_64 以压低电视安装包体积；不要再加入第二份 libbox AAR。
 
-默认 APK 输出为 `app/build/outputs/apk/debug/app-debug.apk`。调试包用于安装验证，发行签名需由发布者设置。
+调试 APK 用于安装验证，发行签名需由发布者设置。
 
 ## 使用
 
 1. 安装 APK 并打开 Aurora TV，在系统 VPN 确认页选择允许。
 2. 等待订阅读取。状态“隧道已启动”表示本地内核完成启动，不代表远端节点连通性已确认。
-3. 在登录页选择“手机扫码配置服务器”，手机和电视使用同一局域网。手机提交后在电视确认，地址和用户名会回填登录页。
-4. 输入 Emby 密码并登录，选择媒体卡片播放。
+3. 添加服务器页左侧直接显示手机二维码，右侧显示地址、端口、用户名、密码和登录按钮。手机和电视使用同一局域网；手机提交后在电视确认，地址和用户名回填右栏。也可用遥控器直接填写右栏。
+4. 输入 Emby 密码并登录；服务允许空密码时可直接留空。选择媒体卡片播放。
 5. 设置页可重新显示二维码，或刷新订阅重试台湾节点。WireGuard 备用入口位于设置页下部。
 
 订阅不可达、订阅无台湾节点、VPN 许可取消或原生内核报错时会显示状态。当前按编号选首个台湾节点，尚未实现自动测速或多节点故障切换。
 
 ## 验证与边界
 
-纯 JVM 测试覆盖服务器 URL 校验、私网 IPv4 选择约束、配对页面/CSP，以及无效表单后使用同一令牌重新提交。Android Keystore、VPN 系统确认、真实设备 TUN、远端 Trojan 握手和 Emby 实际播放需在电视上验证。
+纯 JVM 测试覆盖服务器 URL 校验、私网 IPv4 选择约束、配对页面/CSP、空密码登录、Emby Token 头、服务器子路径和 PlaybackInfo 相对 URL。Android Keystore、VPN 系统确认、真实设备 TUN、远端 Trojan 握手、扫码交互和电视端视频解码仍需设备验证。
 
 本机 Windows 构建环境的用户目录和临时目录存在 Java 写入限制；验证时使用单独的可写构建副本、可写临时目录和本地调试证书。源码不携带这些机器专用路径或证书。最终编译与测试结果见 `BUILD-VERIFICATION.md`。
 

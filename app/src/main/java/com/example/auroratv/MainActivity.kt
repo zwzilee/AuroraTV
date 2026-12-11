@@ -52,7 +52,7 @@ class MainActivity : Activity() {
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         setContentView(root)
         connectBuiltinTaiwanNode()
-        val profile = ServerProfiles(this).selected()
+        val profile = runCatching { ServerProfiles(this).selected() }.getOrNull()
         val savedServer = profile?.url ?: prefs.getString(KEY_SERVER, null)
         val savedToken = profile?.token?.takeIf { it.isNotBlank() }
         if (!savedServer.isNullOrBlank() && !savedToken.isNullOrBlank()) {
@@ -67,63 +67,62 @@ class MainActivity : Activity() {
         } else showLogin()
     }
 
-    private fun showLogin() {
-        homeVisible = false
-        val screen = LinearLayout(this).vertical().apply {
-            setPadding(dp(72), dp(42), dp(72), dp(36))
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        screen.addView(label("AURORA TV", 34, accent, true))
-        screen.addView(label("在大屏上继续观看你的 Emby 媒体库", 20, muted).withMargins(0, 8, 0, 26))
-        val server = input("Emby 服务器地址，例如 https://emby.example.com").apply {
-            setText(prefs.getString(KEY_SERVER, "") ?: "")
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val user = input("用户名").apply { setText(prefs.getString(KEY_USER_NAME, "") ?: "") }
-        val password = input("密码").apply { inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD }
-        screen.addView(server, lp(match = true, height = 58).withMargins(0, 0, 0, 12))
-        screen.addView(user, lp(match = true, height = 58).withMargins(0, 0, 0, 12))
-        screen.addView(password, lp(match = true, height = 58).withMargins(0, 0, 0, 18))
-        val status = label("支持 HTTPS；局域网地址请确保电视可达。", 16, muted)
-        screen.addView(status, lp(match = true, height = 42).withMargins(0, 0, 0, 10))
-        val login = action("登录并进入媒体库", accent).apply {
-            setOnClickListener {
-                val base = server.text.toString().trim()
-                val name = user.text.toString().trim()
-                if (base.isBlank() || name.isBlank()) { status.text = "请填写服务器地址和用户名"; return@setOnClickListener }
-                isEnabled = false
-                status.text = "正在连接 Emby…"
-                io.execute {
-                    try {
-                        val client = EmbyApi(base)
-                        val display = client.authenticate(name, password.text.toString())
-                        prefs.edit().putString(KEY_SERVER, base).remove(KEY_TOKEN)
-                            .putString(KEY_USER_ID, client.userId).putString(KEY_USER_NAME, display).apply()
-                        val profiles = ServerProfiles(this@MainActivity)
-                        val saved = profiles.save(Profile("", display, base, name, client.accessToken, client.userId))
-                        profiles.select(saved.id)
-                        api = client
-                        runOnUiThread { showHome() }
-                    } catch (error: Throwable) {
-                        runOnUiThread { isEnabled = true; status.text = error.message ?: "登录失败" }
-                    }
-                }
-            }
-        }
-        screen.addView(login, lp(match = false, height = 64, width = 320))
-        val pairing = action("手机扫码配置服务器", Color.rgb(34, 45, 61)).apply {
-            contentDescription = "手机扫码配置服务器"
-            setOnClickListener {
-                startActivityForResult(Intent(this@MainActivity, PairingActivity::class.java), PAIR_REQUEST)
-            }
-        }
-        screen.addView(pairing, lp(match = false, height = 58, width = 320).withMargins(0, 14, 0, 0))
-        screen.addView(label("方向键选择，OK 确认", 15, muted).withMargins(0, 22, 0, 0))
-        replace(ScrollView(this).apply { addView(screen) })
-        login.requestFocus()
+    private var pairingPanel: PhonePairingPanel? = null
+    private var loginForm: ServerLoginForm? = null
+    private var activityVisible = false
+
+    override fun onStart() {
+        super.onStart()
+        activityVisible = true
+        pairingPanel?.start()
     }
 
+    override fun onStop() {
+        activityVisible = false
+        pairingPanel?.stop()
+        super.onStop()
+    }
+
+    private fun closeLoginPanel() {
+        pairingPanel?.close()
+        pairingPanel = null
+        loginForm?.close()
+        loginForm = null
+    }
+
+    private fun showLogin() {
+        homeVisible = false
+        closeLoginPanel()
+        val screen = LinearLayout(this).vertical().apply {
+            setPadding(dp(36), dp(20), dp(36), dp(16))
+        }
+        screen.addView(label("添加 Emby 服务器", 28, text, true), lp(true, 44))
+        val columns = LinearLayout(this).horizontal()
+        val form = ServerLoginForm(this) { client, saved ->
+            prefs.edit().putString(KEY_SERVER, saved.url).remove(KEY_TOKEN)
+                .putString(KEY_USER_ID, client.userId).putString(KEY_USER_NAME, saved.username).apply()
+            api = client
+            showHome()
+        }
+        val panel = PhonePairingPanel(this) { profile ->
+            prefs.edit().putString(KEY_SERVER, profile.url).putString(KEY_USER_NAME, profile.username).apply()
+            form.fill(profile.url, profile.username)
+            form.urlField.requestFocus()
+        }
+        loginForm = form
+        pairingPanel = panel
+        val selected = runCatching { ServerProfiles(this).selected() }.getOrNull()
+        form.fill(selected?.url ?: prefs.getString(KEY_SERVER, "").orEmpty(), selected?.username ?: prefs.getString(KEY_USER_NAME, "").orEmpty())
+        form.connectFocus(panel.refreshButton)
+        columns.addView(panel.view, LinearLayout.LayoutParams(0, -2, 0.42f))
+        columns.addView(form.view, LinearLayout.LayoutParams(0, -2, 0.58f))
+        screen.addView(columns, lp(true, -2))
+        replace(ScrollView(this).apply { addView(screen) })
+        form.urlField.requestFocus()
+        if (activityVisible) panel.start()
+    }
     private fun showHome() {
+        closeLoginPanel()
         homeVisible = true
         val client = api ?: run { showLogin(); return }
         val screen = LinearLayout(this).vertical().apply { setPadding(dp(54), dp(30), dp(54), dp(24)) }
@@ -233,12 +232,14 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        closeLoginPanel()
         trojan.close()
         io.shutdownNow()
         super.onDestroy()
     }
 
     private fun showSettings() {
+        closeLoginPanel()
         homeVisible = false
         val screen = LinearLayout(this).vertical().apply { setPadding(dp(70), dp(38), dp(70), dp(28)) }
         val header = LinearLayout(this).horizontal().apply { gravity = Gravity.CENTER_VERTICAL }
@@ -307,12 +308,22 @@ class MainActivity : Activity() {
             }
         }
         if (requestCode == PAIR_REQUEST && resultCode == RESULT_OK) {
-            val profiles = ServerProfiles(this)
-            data?.getStringExtra(PairingActivity.EXTRA_PROFILE_ID)?.let { profiles.select(it) }
-            profiles.selected()?.let { profile ->
+            val profile = runCatching {
+                val profiles = ServerProfiles(this)
+                data?.getStringExtra(PairingActivity.EXTRA_PROFILE_ID)?.let { profiles.select(it) }
+                profiles.selected()
+            }.getOrNull()
+            if (profile != null) {
                 prefs.edit().putString(KEY_SERVER, profile.url).putString(KEY_USER_NAME, profile.username).apply()
-                showLogin()
-            }
+                if (profile.token.isNotBlank()) {
+                    api = EmbyApi(profile.url).apply {
+                        accessToken = profile.token
+                        userId = profile.userId
+                        userName = profile.username
+                    }
+                    showHome()
+                } else showLogin()
+            } else showLogin()
         }
     }
 

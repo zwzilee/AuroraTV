@@ -118,6 +118,7 @@ class EmbyApi(private val rawServer: String) {
             doInput = true
             setRequestProperty("Accept", "application/json")
             setRequestProperty("X-Emby-Authorization", authHeader())
+            if (accessToken.isNotBlank()) setRequestProperty("X-Emby-Token", accessToken)
             if (body != null) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
