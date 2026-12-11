@@ -1,0 +1,7 @@
+**/build/
+.gradle/
+_buildenv/
+dist/*.apk
+dist/*.zip
+app/libs/libbox-android-1.0.1.aar
+app/libs/libbox-inspect*/

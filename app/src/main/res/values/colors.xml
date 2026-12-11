@@ -1,0 +1,8 @@
+<resources>
+    <color name="aurora_bg">#090D14</color>
+    <color name="aurora_surface">#141C28</color>
+    <color name="aurora_surface_focus">#283A54</color>
+    <color name="aurora_text">#F3F6FC</color>
+    <color name="aurora_muted">#A9B5C7</color>
+    <color name="aurora_accent">#8AB4F8</color>
+</resources>
